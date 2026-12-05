@@ -1,4 +1,4 @@
-import { Axios, Method } from "axios";
+import { Axios, isAxiosError, isCancel, Method } from "axios";
 import { RTSPToken, TuyaDevice, TuyaDeviceFunction, TuyaDeviceSchema, TuyaDeviceStatus, TuyaResponse } from "./const";
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomInt, randomUUID } from "node:crypto";
 import { MqttConfig } from "./mq";
@@ -58,7 +58,17 @@ export class TuyaSharingAPI {
   }
 
   public async getHLS(deviceId: string): Promise<RTSPToken> {
-    return this.allocateVideoStream(deviceId, "hls", AbortSignal.timeout(10000));
+    try {
+      return await this.allocateVideoStream(deviceId, "hls", AbortSignal.timeout(15000));
+    } catch (error) {
+      if (isCancel(error))
+        throw new Error("Tuya Cloud HLS allocation timed out");
+      if (isAxiosError(error)) {
+        const status = error.response?.status;
+        throw new Error(status ? `Tuya Cloud HLS returned HTTP ${status}` : "Tuya Cloud HLS request failed");
+      }
+      throw error;
+    }
   }
 
   private async allocateVideoStream(deviceId: string, type: "rtsp" | "hls", signal?: AbortSignal): Promise<RTSPToken> {
@@ -77,7 +87,9 @@ export class TuyaSharingAPI {
         expires: (response?.t ?? 0) + 30_000, // This will expire in 30 seconds.
       };
     } else {
-      throw new Error(`Failed to allocate Tuya ${type.toUpperCase()} stream`);
+      const code = Number(response.code);
+      const reason = Number.isInteger(code) ? ` (Tuya code ${code})` : "";
+      throw new Error(`Failed to allocate Tuya Cloud ${type.toUpperCase()}${reason}`);
     }
   }
 

@@ -24,8 +24,7 @@ import sdk, {
   PanTiltZoomMovement,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
-import { RTSPToken, TuyaDeviceStatus } from "../tuya/const";
-import { TuyaSharingAPI } from "../tuya/sharing";
+import { TuyaDeviceStatus } from "../tuya/const";
 
 const CLOUD_HLS: ResponseMediaStreamOptions = {
   id: "cloud-hls",
@@ -74,20 +73,6 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
   private ptzQueue: Promise<void> = Promise.resolve();
-  private hlsAvailable?: Promise<boolean>;
-  private initialHls?: RTSPToken;
-
-  private async supportsHls(): Promise<boolean> {
-    const api = this.plugin.api;
-    if (!(api instanceof TuyaSharingAPI) || !this.tuyaDevice.online)
-      return false;
-
-    this.hlsAvailable ??= api.getHLS(this.tuyaDevice.id).then(stream => {
-      this.initialHls = stream;
-      return true;
-    }, () => false);
-    return this.hlsAvailable;
-  }
 
   private writableSchema(code: string) {
     return this.tuyaDevice.schema.find(s => s.code === code && (s.mode === "rw" || s.mode === "w"));
@@ -215,30 +200,20 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
 
   // Video Camera
   async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
-    // Always create new rtsp since it can only be used once and we only have 30 seconds before we can
-    // use it.
     if (!this.tuyaDevice.online) {
       this.log.e(`${this.name} is currently offline. Will not be able to stream until device is back online.`);
       throw new Error(`Failed to stream ${this.name}: Camera is offline.`);
     }
 
     const api = this.plugin.api;
-    const streamOptions = options?.id === CLOUD_RTSP.id
-      ? CLOUD_RTSP
-      : (await this.getVideoStreamOptions())[0];
-    if (options?.id && options.id !== streamOptions.id)
+    const streamOptions = (await this.getVideoStreamOptions())
+      .find(stream => stream.id === (options?.id ?? CLOUD_RTSP.id));
+    if (!streamOptions)
       throw new Error("Requested Tuya stream is unavailable");
 
-    let stream: RTSPToken | undefined;
-    if (streamOptions.id === CLOUD_HLS.id && api instanceof TuyaSharingAPI) {
-      const initial = this.initialHls;
-      this.initialHls = undefined;
-      stream = initial && initial.expires > Date.now() + 5000
-        ? initial
-        : await api.getHLS(this.tuyaDevice.id);
-    } else {
-      stream = await api?.getRTSP(this.tuyaDevice.id);
-    }
+    const stream = streamOptions.id === CLOUD_HLS.id && api && "getHLS" in api
+      ? await api.getHLS(this.tuyaDevice.id)
+      : await api?.getRTSP(this.tuyaDevice.id);
     if (!stream?.url)
       throw new Error(`Failed to capture stream for ${this.name}: URL unavailable.`);
 
@@ -253,7 +228,10 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   }
 
   async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
-    const options = await this.supportsHls() ? [CLOUD_HLS, CLOUD_RTSP] : [CLOUD_RTSP];
+    const api = this.plugin.api;
+    // Stream discovery happens while rendering settings, before a viewer is ready.
+    // Allocate a signed URL only when its stream is opened.
+    const options = api && "getHLS" in api ? [CLOUD_RTSP, CLOUD_HLS] : [CLOUD_RTSP];
     return structuredClone(options);
   }
 

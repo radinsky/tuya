@@ -9,6 +9,7 @@ export enum TuyaLoginMethod {
 export type TuyaTokenInfo = (TuyaSharingTokenInfo & { type: TuyaLoginMethod.App }) | (TuyaCloudTokenInfo & { type: TuyaLoginMethod.Account });
 
 export type TuyaResponse<T> = {
+  code?: number;
   success?: boolean;
   t?: number;
   result: T;
