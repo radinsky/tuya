@@ -17,6 +17,11 @@ import sdk, {
   Device,
   ScryptedDeviceType,
   ScryptedInterface,
+  Buttons,
+  PressButtons,
+  PanTiltZoom,
+  PanTiltZoomCommand,
+  PanTiltZoomMovement,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
 import { TuyaDeviceStatus } from "../tuya/const";
@@ -33,11 +38,100 @@ const SCHEMA_CODE = {
   ALARM_MESSAGE: ['alarm_message'],
   LIGHT_ON: ['floodlight_switch'],
   LIGHT_BRIGHT: ['floodlight_lightness'],
-  INDICATOR: ["basic_indicator"]
+  INDICATOR: ["basic_indicator"],
+  PRIVACY: "basic_private",
+  PTZ_CONTROL: "ptz_control",
+  PTZ_STOP: "ptz_stop"
 };
 
-export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff {
+// Tuya's standard ptz_control values, indexed by tilt and pan signs.
+const PTZ_DIRECTIONS = [
+  ["5", "4", "3"],
+  ["6", undefined, "2"],
+  ["7", "0", "1"],
+];
+
+export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom {
   private lightAccessory: ScryptedDeviceBase | undefined;
+  private privacyAccessory: ScryptedDeviceBase | undefined;
+  private privacyRegistration: Promise<void> | undefined;
+  private ptzQueue: Promise<void> = Promise.resolve();
+
+  private writableSchema(code: string) {
+    return this.tuyaDevice.schema.find(s => s.code === code && (s.mode === "rw" || s.mode === "w"));
+  }
+
+  private get privacySupported() {
+    const schema = this.writableSchema(SCHEMA_CODE.PRIVACY);
+    return schema?.type === "Boolean";
+  }
+
+  private get lightButtonsSupported() {
+    return this.writableSchema(SCHEMA_CODE.LIGHT_ON[0])?.type === "Boolean";
+  }
+
+  private get ptzDirections(): string[] {
+    const direction = this.writableSchema(SCHEMA_CODE.PTZ_CONTROL);
+    const stop = this.writableSchema(SCHEMA_CODE.PTZ_STOP);
+    if (direction?.type !== "Enum" || stop?.type !== "Boolean") return [];
+    return Array.isArray(direction.specs?.range) ? direction.specs.range : [];
+  }
+
+  private get panSupported() {
+    const directions = this.ptzDirections;
+    return directions.includes("2") && directions.includes("6");
+  }
+
+  private get tiltSupported() {
+    const directions = this.ptzDirections;
+    return directions.includes("0") && directions.includes("4");
+  }
+
+  private async sendCameraCommand(code: string, value: TuyaDeviceStatus["value"]) {
+    if (!this.writableSchema(code)) throw new Error(`Unsupported camera command: ${code}`);
+    if (!await this.plugin.api?.sendCommands(this.tuyaDevice.id, [{ code, value }]))
+      throw new Error(`Tuya rejected camera command: ${code}`);
+  }
+
+  async pressButton(button: string): Promise<void> {
+    switch (button) {
+      case "Enable Privacy":
+      case "Disable Privacy":
+        if (!this.privacySupported) break;
+        return this.sendCameraCommand(SCHEMA_CODE.PRIVACY, button === "Enable Privacy");
+      case "Camera Light On":
+      case "Camera Light Off":
+        if (!this.lightButtonsSupported) break;
+        return this.sendCameraCommand(SCHEMA_CODE.LIGHT_ON[0], button === "Camera Light On");
+    }
+    throw new Error(`Unsupported camera button: ${button}`);
+  }
+
+  async ptzCommand(command: PanTiltZoomCommand): Promise<void> {
+    if (command.movement && command.movement !== PanTiltZoomMovement.Relative &&
+        command.movement !== PanTiltZoomMovement.Continuous)
+      throw new Error("Unsupported PTZ movement type");
+    const { pan = 0, tilt = 0, zoom = 0, preset, timeout = 250 } = command;
+    if (zoom !== 0 || preset !== undefined || !Number.isFinite(pan) || !Number.isFinite(tilt))
+      throw new Error("Unsupported PTZ command");
+    if (!this.panSupported && !this.tiltSupported) throw new Error("PTZ is unavailable");
+    const direction = PTZ_DIRECTIONS[Math.sign(tilt) + 1][Math.sign(pan) + 1];
+    if (direction && !this.ptzDirections.includes(direction))
+      throw new Error("Unsupported PTZ direction");
+    // Serialize bounded movement pulses so an earlier stop cannot cancel a later move.
+    const duration = Number.isFinite(timeout) ? Math.max(0, Math.min(1000, timeout)) : 250;
+    const task = this.ptzQueue.then(async () => {
+      if (!direction) return this.sendCameraCommand(SCHEMA_CODE.PTZ_STOP, true);
+      try {
+        await this.sendCameraCommand(SCHEMA_CODE.PTZ_CONTROL, direction);
+        await new Promise<void>(resolve => setTimeout(resolve, duration));
+      } finally {
+        await this.sendCameraCommand(SCHEMA_CODE.PTZ_STOP, true);
+      }
+    });
+    this.ptzQueue = task.catch(() => {});
+    await task;
+  }
 
   get deviceSpecs(): Device {
     const indicatorSchema = !!this.getSchema(...SCHEMA_CODE.INDICATOR);
@@ -54,6 +148,9 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
         indicatorSchema ? ScryptedInterface.OnOff : null,
         motionSchema ? ScryptedInterface.MotionSensor : null,
         doorbellSchema ? ScryptedInterface.BinarySensor : null,
+        this.panSupported || this.tiltSupported ? ScryptedInterface.PanTiltZoom : null,
+        this.privacySupported || this.lightButtonsSupported ? ScryptedInterface.Buttons : null,
+        this.privacySupported || this.lightButtonsSupported ? ScryptedInterface.PressButtons : null,
       ]
       .filter((p): p is ScryptedInterface => !!p)
     }
@@ -62,8 +159,10 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   async getDevice(nativeId: ScryptedNativeId) {
     if (nativeId === this.nativeId + "-light") {
       return this.lightAccessory;
+    } else if (nativeId === this.nativeId + "-privacy") {
+      return this.privacyAccessory;
     } else {
-      throw new Error("Light not found")
+      throw new Error("Camera accessory not found")
     }
   }
 
@@ -126,8 +225,52 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     ];
   }
 
+  async updateAllValues(): Promise<void> {
+    if (this.panSupported || this.tiltSupported) {
+      this.ptzCapabilities = { pan: this.panSupported, tilt: this.tiltSupported, zoom: false };
+    }
+    if (this.privacySupported || this.lightButtonsSupported) {
+      this.buttons = [
+        ...(this.privacySupported ? ["Enable Privacy", "Disable Privacy"] : []),
+        ...(this.lightButtonsSupported ? ["Camera Light On", "Camera Light Off"] : []),
+      ];
+    }
+
+    await super.updateAllValues();
+  }
+
+  private async updatePrivacyStatus(): Promise<void> {
+    // A readable and writable privacy DP can also expose a stateful switch.
+    // Keep the camera's existing OnOff interface dedicated to its indicator.
+    const privacySchema = this.getSchema(SCHEMA_CODE.PRIVACY);
+    if (privacySchema?.mode !== "rw" || privacySchema.type !== "Boolean") return;
+    if (!this.privacyRegistration) {
+      const accessory = Object.assign(new ScryptedDeviceBase(this.tuyaDevice.id + "-privacy"), {
+        turnOn: () => this.sendCameraCommand(SCHEMA_CODE.PRIVACY, true),
+        turnOff: () => this.sendCameraCommand(SCHEMA_CODE.PRIVACY, false),
+      } satisfies OnOff);
+      this.privacyAccessory = accessory;
+      this.privacyRegistration = sdk.deviceManager.onDeviceDiscovered({
+        providerNativeId: this.tuyaDevice.id,
+        name: this.tuyaDevice.name + " Privacy Mode",
+        nativeId: accessory.nativeId,
+        info: this.deviceSpecs.info,
+        type: ScryptedDeviceType.Switch,
+        interfaces: [ScryptedInterface.OnOff],
+      }).then(() => {}).catch(error => {
+        this.privacyRegistration = undefined;
+        this.privacyAccessory = undefined;
+        this.console.error("Failed to register Tuya camera privacy switch", error);
+      });
+    }
+    await this.privacyRegistration;
+    const value = this.getStatus(SCHEMA_CODE.PRIVACY)?.value;
+    if (typeof value === "boolean" && this.privacyAccessory)
+      this.privacyAccessory.on = value;
+  }
+
   async updateStatus(status: TuyaDeviceStatus[]): Promise<void> {
-    super.updateStatus(status);
+    await super.updateStatus(status);
 
     const indicatorSchema = this.getSchema(...SCHEMA_CODE.INDICATOR);
     if (indicatorSchema) {
@@ -193,5 +336,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
       const lightStatus = status.find(s=> s.code === lightSchema.code);
       lightStatus && (this.lightAccessory.on = !!lightStatus.value);
     }
+
+    await this.updatePrivacyStatus();
   }
 }

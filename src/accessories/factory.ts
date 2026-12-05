@@ -9,6 +9,7 @@ export function createTuyaDevice(state: TuyaDevice, plugin: TuyaPlugin): TuyaAcc
   switch (state.category) {
     case "pettv":
     case "sp":
+    case "cdsxj":
     case "dghsxj":
       return new TuyaCamera(state, plugin)
     default: return null;
