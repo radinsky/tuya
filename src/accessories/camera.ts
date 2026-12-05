@@ -22,6 +22,9 @@ import sdk, {
   PanTiltZoom,
   PanTiltZoomCommand,
   PanTiltZoomMovement,
+  Setting,
+  Settings,
+  SettingValue,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
 import { TuyaDeviceStatus } from "../tuya/const";
@@ -51,7 +54,18 @@ const PTZ_DIRECTIONS = [
   ["7", "0", "1"],
 ];
 
-export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom {
+// Reuse the setting from the earlier local build.
+const LOCAL_RTSP_STORAGE_KEY = "studio_tuya_controls_v1_local_rtsp";
+const LOCAL_RTSP_SETTING = "local_rtsp";
+const LOCAL_RTSP_STREAM: ResponseMediaStreamOptions = {
+  id: "local-rtsp",
+  name: "Native Local RTSP",
+  container: "rtsp",
+  source: "local",
+  tool: "ffmpeg",
+};
+
+export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom, Settings {
   private lightAccessory: ScryptedDeviceBase | undefined;
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
@@ -145,6 +159,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
         ...super.deviceSpecs.interfaces,
         ScryptedInterface.VideoCamera,
         ScryptedInterface.DeviceProvider,
+        ScryptedInterface.Settings,
         indicatorSchema ? ScryptedInterface.OnOff : null,
         motionSchema ? ScryptedInterface.MotionSensor : null,
         doorbellSchema ? ScryptedInterface.BinarySensor : null,
@@ -181,8 +196,56 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     await this.sendCommands({ code: indicatorSchema.code, value: true })
   }
 
+  async getSettings(): Promise<Setting[]> {
+    return [{
+      key: LOCAL_RTSP_SETTING,
+      title: "Native Local RTSP URL",
+      description: "Use your camera's direct main-stream RTSP URL. Leave blank to use Tuya Cloud RTSP.",
+      type: "password",
+      value: this.storage.getItem(LOCAL_RTSP_STORAGE_KEY) || "",
+    }];
+  }
+
+  async putSetting(key: string, value: SettingValue): Promise<void> {
+    if (key !== LOCAL_RTSP_SETTING)
+      throw new Error("Unknown Tuya camera setting");
+    if (value != null && typeof value !== "string")
+      throw new Error("Enter a direct RTSP URL");
+
+    const url = value?.trim();
+    if (url) {
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new Error("Enter a valid RTSP or RTSPS URL");
+      }
+      if (!["rtsp:", "rtsps:"].includes(parsed.protocol) || !parsed.hostname ||
+          ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname))
+        throw new Error("Enter the camera's direct RTSP or RTSPS URL");
+      this.storage.setItem(LOCAL_RTSP_STORAGE_KEY, url);
+    } else {
+      this.storage.removeItem(LOCAL_RTSP_STORAGE_KEY);
+    }
+
+    this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+  }
+
   // Video Camera
   async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
+    const localUrl = this.storage.getItem(LOCAL_RTSP_STORAGE_KEY);
+    if (localUrl) {
+      if (options?.id && options.id !== LOCAL_RTSP_STREAM.id)
+        throw new Error("Stream selection changed. Reopen the camera stream.");
+      return this.createMediaObject({
+        url: localUrl,
+        container: "rtsp",
+        mediaStreamOptions: LOCAL_RTSP_STREAM,
+      } satisfies MediaStreamUrl, ScryptedMimeTypes.MediaStreamUrl);
+    }
+    if (options?.id === LOCAL_RTSP_STREAM.id)
+      throw new Error("Local RTSP is no longer configured. Reopen the camera stream.");
+
     // Always create new rtsp since it can only be used once and we only have 30 seconds before we can
     // use it.
     if (!this.tuyaDevice.online) {
@@ -208,6 +271,9 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   }
 
   async getVideoStreamOptions(): Promise<[ResponseMediaStreamOptions]> {
+    if (this.storage.getItem(LOCAL_RTSP_STORAGE_KEY))
+      return [LOCAL_RTSP_STREAM];
+
     return [
       {
         id: "cloud-rtsp",
