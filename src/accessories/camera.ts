@@ -24,7 +24,25 @@ import sdk, {
   PanTiltZoomMovement,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
-import { TuyaDeviceStatus } from "../tuya/const";
+import { RTSPToken, TuyaDeviceStatus } from "../tuya/const";
+import { TuyaSharingAPI } from "../tuya/sharing";
+
+const CLOUD_HLS: ResponseMediaStreamOptions = {
+  id: "cloud-hls",
+  name: "Cloud HLS",
+  container: "hls",
+  source: "cloud",
+  tool: "ffmpeg",
+};
+const CLOUD_RTSP: ResponseMediaStreamOptions = {
+  id: "cloud-rtsp",
+  name: "Cloud RTSP",
+  container: "rtsp",
+  video: { codec: "h264" },
+  audio: { codec: "pcm_ulaw" },
+  source: "cloud",
+  tool: "ffmpeg",
+};
 
 // TODO: Allow setting motion info based on dp name?
 const SCHEMA_CODE = {
@@ -56,6 +74,20 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
   private ptzQueue: Promise<void> = Promise.resolve();
+  private hlsAvailable?: Promise<boolean>;
+  private initialHls?: RTSPToken;
+
+  private async supportsHls(): Promise<boolean> {
+    const api = this.plugin.api;
+    if (!(api instanceof TuyaSharingAPI) || !this.tuyaDevice.online)
+      return false;
+
+    this.hlsAvailable ??= api.getHLS(this.tuyaDevice.id).then(stream => {
+      this.initialHls = stream;
+      return true;
+    }, () => false);
+    return this.hlsAvailable;
+  }
 
   private writableSchema(code: string) {
     return this.tuyaDevice.schema.find(s => s.code === code && (s.mode === "rw" || s.mode === "w"));
@@ -190,39 +222,39 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
       throw new Error(`Failed to stream ${this.name}: Camera is offline.`);
     }
 
-    const rtsps = await this.plugin.api?.getRTSP(this.tuyaDevice.id);
+    const api = this.plugin.api;
+    const streamOptions = options?.id === CLOUD_RTSP.id
+      ? CLOUD_RTSP
+      : (await this.getVideoStreamOptions())[0];
+    if (options?.id && options.id !== streamOptions.id)
+      throw new Error("Requested Tuya stream is unavailable");
 
-    if (!rtsps) {
-      this.log.e("There was an error retreiving camera's live feed camera feed.");
-      throw new Error(`Failed to capture stream for ${this.name}: RTSPS link not found.`);
+    let stream: RTSPToken | undefined;
+    if (streamOptions.id === CLOUD_HLS.id && api instanceof TuyaSharingAPI) {
+      const initial = this.initialHls;
+      this.initialHls = undefined;
+      stream = initial && initial.expires > Date.now() + 5000
+        ? initial
+        : await api.getHLS(this.tuyaDevice.id);
+    } else {
+      stream = await api?.getRTSP(this.tuyaDevice.id);
     }
+    if (!stream?.url)
+      throw new Error(`Failed to capture stream for ${this.name}: URL unavailable.`);
 
     return this.createMediaObject(
       {
-        url: rtsps.url,
-        container: "rtsp",
-        mediaStreamOptions: (await this.getVideoStreamOptions())[0],
+        url: stream.url,
+        container: streamOptions.container,
+        mediaStreamOptions: streamOptions,
       } satisfies MediaStreamUrl,
       ScryptedMimeTypes.MediaStreamUrl
     );
   }
 
-  async getVideoStreamOptions(): Promise<[ResponseMediaStreamOptions]> {
-    return [
-      {
-        id: "cloud-rtsp",
-        name: "Cloud RTSP",
-        container: "rtsp",
-        video: {
-          codec: "h264",
-        },
-        audio: {
-          codec: "pcm_ulaw",
-        },
-        source: "cloud",
-        tool: "ffmpeg",
-      },
-    ];
+  async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
+    const options = await this.supportsHls() ? [CLOUD_HLS, CLOUD_RTSP] : [CLOUD_RTSP];
+    return structuredClone(options);
   }
 
   async updateAllValues(): Promise<void> {

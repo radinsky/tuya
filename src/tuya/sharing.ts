@@ -54,20 +54,30 @@ export class TuyaSharingAPI {
   }
 
   public async getRTSP(deviceId: string): Promise<RTSPToken> {
+    return this.allocateVideoStream(deviceId, "rtsp");
+  }
+
+  public async getHLS(deviceId: string): Promise<RTSPToken> {
+    return this.allocateVideoStream(deviceId, "hls", AbortSignal.timeout(10000));
+  }
+
+  private async allocateVideoStream(deviceId: string, type: "rtsp" | "hls", signal?: AbortSignal): Promise<RTSPToken> {
     const response = await this._request<{ url: string }>(
       "post",
       `/v1.0/m/ipc/${deviceId}/stream/actions/allocate`,
       undefined,
-      { type: "rtsp" }
+      { type },
+      false,
+      signal
     );
 
-    if (response.success) {
+    if (response.success && response.result?.url) {
       return {
         url: response.result.url,
         expires: (response?.t ?? 0) + 30_000, // This will expire in 30 seconds.
       };
     } else {
-      throw new Error(`Failed to retrieve RTSP for camera ${deviceId}`)
+      throw new Error(`Failed to allocate Tuya ${type.toUpperCase()} stream`);
     }
   }
 
@@ -143,7 +153,8 @@ export class TuyaSharingAPI {
     path: string,
     params?: { [k: string]: any },
     body?: { [k: string]: any },
-    skipRefreshToken?: boolean
+    skipRefreshToken?: boolean,
+    signal?: AbortSignal
   ): Promise<TuyaResponse<T>> {
     if (!skipRefreshToken) await this.refreshTokenIfNeeded();
 
@@ -180,6 +191,7 @@ export class TuyaSharingAPI {
     const response = await this.session.request({
       method,
       url: path,
+      signal,
       params: !params || !Object.keys(params).length ? undefined : params,
       headers: Object.fromEntries(headers),
       data: !body || !Object.keys(body).length ? undefined : JSON.stringify(body)
