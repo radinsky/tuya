@@ -154,20 +154,54 @@ function bind(port, address, receive) {
   });
 }
 
-async function discover(deviceId, milliseconds = 16000) {
+async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] } = {}) {
   const addresses = new Map();
   const services = new Map();
   const sockets = [];
+  const announcedIds = new Set();
+  const pairedSeen = new Set();
+  const cameraIds = new Set([deviceId, serial].filter(Boolean));
   const interfaces = Object.values(networkInterfaces()).flat()
     .filter(entry => entry && entry.family === 'IPv4' && !entry.internal);
+  const diagnostics = {
+    networks: interfaces.map(({ cidr, address }) => cidr || address),
+    listeners: [],
+    tuyaSent: 0,
+    tuyaDatagrams: 0,
+    tuyaReceived: 0,
+    matchedCamera: 0,
+    missingAddress: 0,
+    differentAddress: 0,
+    mdnsSent: 0,
+    mdnsResponses: 0,
+  };
+  const pairedIds = new Set(knownIds);
 
   function tuyaMessage(packet, remote) {
+    diagnostics.tuyaDatagrams++;
     const data = decodeAnnouncement(packet);
-    if (data?.gwId === deviceId && data.ip === remote.address)
-      addresses.set(remote.address, Boolean(Object.keys(data).some(key => /rtsp|profile|stream/i.test(key))));
+    const ids = [data?.gwId, data?.devId, data?.uuid].filter(id => typeof id === 'string' && id.length);
+    if (!ids.length || data?.from === 'app') return;
+    diagnostics.tuyaReceived++;
+    announcedIds.add(ids[0]);
+    for (const id of ids) {
+      if (pairedIds.has(id)) pairedSeen.add(id);
+    }
+    if (!ids.some(id => cameraIds.has(id))) return;
+    diagnostics.matchedCamera++;
+    if (!data.ip) {
+      diagnostics.missingAddress++;
+    } else if (data.ip !== remote.address) {
+      diagnostics.differentAddress++;
+    } else {
+      const metadata = Object.keys(data).some(key => /rtsp|profile|stream/i.test(key));
+      addresses.set(remote.address, addresses.get(remote.address) || metadata);
+    }
   }
 
   function mdnsMessage(socket, packet, remote) {
+    if (packet.length >= 12 && (packet.readUInt16BE(2) & 0x8000))
+      diagnostics.mdnsResponses++;
     const records = dnsRecords(packet);
     if (!records.length) return;
     const peers = services.get(remote.address) || new Map();
@@ -192,10 +226,25 @@ async function discover(deviceId, milliseconds = 16000) {
   }
 
   try {
-    await Promise.allSettled([6666, 6667, 7000].map(async port => {
-      sockets.push(await bind(port, '0.0.0.0', tuyaMessage));
+    await Promise.all([6666, 6667, 7000].map(async port => {
+      try {
+        sockets.push(await bind(port, '0.0.0.0', tuyaMessage));
+        diagnostics.listeners.push(`${port} open`);
+      } catch {
+        diagnostics.listeners.push(`${port} unavailable`);
+      }
     }));
     const queries = [];
+    try {
+      const multicast = await bind(5353, '0.0.0.0', (packet, remote) => mdnsMessage(multicast, packet, remote));
+      sockets.push(multicast);
+      for (const { address } of interfaces) {
+        try { multicast.addMembership('224.0.0.251', address); } catch {}
+      }
+      diagnostics.listeners.push('5353 open');
+    } catch {
+      diagnostics.listeners.push('5353 unavailable');
+    }
     await Promise.allSettled(interfaces.map(async ({ address, netmask }) => {
       const broadcast = address.split('.').map((value, index) =>
         Number(value) | (255 ^ Number(netmask.split('.')[index]))).join('.');
@@ -214,8 +263,14 @@ async function discover(deviceId, milliseconds = 16000) {
       const tuya = tuyaQuery(address);
       const mdns = dnsQuery(service, 12);
       queries.push(() => {
-        socket.send(tuya, 7000, broadcast, () => {});
-        if (multicast) socket.send(mdns, 5353, '224.0.0.251', () => {});
+        socket.send(tuya, 7000, broadcast, error => {
+          if (!error) diagnostics.tuyaSent++;
+        });
+        if (multicast) {
+          socket.send(mdns, 5353, '224.0.0.251', error => {
+            if (!error) diagnostics.mdnsSent++;
+          });
+        }
         for (const peerAddress of addresses.keys()) {
           for (const record of services.get(peerAddress)?.values() || [])
             queryDetails(socket, peerAddress, record);
@@ -231,7 +286,7 @@ async function discover(deviceId, milliseconds = 16000) {
     } finally {
       clearInterval(interval);
     }
-    return { addresses, services };
+    return { addresses, services, diagnostics, announced: announcedIds.size, pairedSeen: pairedSeen.size };
   } finally {
     sockets.forEach(socket => socket.close());
   }
@@ -267,16 +322,25 @@ async function main() {
       password: token, direct: false, local: false,
     });
     failure = 'Could not identify one Tuya camera by that name.';
-    const matches = Object.values(client.systemManager.getSystemState()).filter(state =>
-      state.pluginId?.value === '@scrypted/tuya' && state.name?.value === name
-      && state.interfaces?.value?.includes('VideoCamera'));
+    const devices = Object.values(client.systemManager.getSystemState())
+      .filter(state => state.pluginId?.value === '@scrypted/tuya');
+    const matches = devices.filter(state => state.name?.value === name && state.interfaces?.value?.includes('VideoCamera'));
     const id = matches[0]?.nativeId?.value;
     if (matches.length !== 1 || typeof id !== 'string' || !id) throw new Error();
+    const serial = matches[0]?.info?.value?.serialNumber;
+    const knownIds = devices.flatMap(device => [device.nativeId?.value, device.info?.value?.serialNumber]).filter(Boolean);
     client.disconnect();
     client = undefined;
 
     failure = 'Could not listen for local discovery on this container’s network.';
-    const { addresses, services } = await discover(id);
+    const result = await discover(id, undefined, { serial, knownIds });
+    const { addresses, services, diagnostics: stats } = result;
+    print(`Container IPv4: ${stats.networks.join(', ') || 'no non-loopback interface'}.`);
+    print(`UDP listeners: ${stats.listeners.sort().join(', ')}.`);
+    print(`Tuya: ${stats.tuyaSent} requests sent, ${stats.tuyaDatagrams} datagrams received, ${stats.tuyaReceived} decoded device announcements.`);
+    print(`LAN identities: ${result.announced} distinct announcements, ${result.pairedSeen} known Tuya identifiers seen.`);
+    print(`Studio identity matches: ${stats.matchedCamera}. Missing advertised IP: ${stats.missingAddress}. Sender/IP disagreement: ${stats.differentAddress}.`);
+    print(`mDNS: ${stats.mdnsSent} RTSP queries sent, ${stats.mdnsResponses} replies received, ${services.size} sources advertising RTSP.`);
     if (addresses.size !== 1) {
       print(`Tuya LAN identity: ${addresses.size ? 'multiple addresses claimed the device ID' : 'no matching announcement received'}.`);
       return;
