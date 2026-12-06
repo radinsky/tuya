@@ -47,15 +47,17 @@ function getLanAddress(device: TuyaDevice): string | undefined {
 }
 
 export async function testModelStreams(device: TuyaDevice, ffmpeg: string): Promise<ModelStreamTest> {
-  const model = device.model?.trim().toUpperCase();
-  const product = device.product_name?.trim();
-  const supported = model ? model === "TY-L73PA1800" : product === "1800三光摇头机";
-  if (!supported)
-    return { status: "The camera model did not match the tested Studio model.", streams: [] };
+  // The test button already scopes this probe to the camera selected by the user.
+  const modelLabels = [device.model, device.product_name].flatMap(label => {
+    if (typeof label !== "string" || !label.trim()) return [];
+    return [label.trim()];
+  });
+  const model = [...new Set(modelLabels)].join(" / ");
+  const identity = model ? `Smart Life reports ${model}.` : "Smart Life supplied no model label.";
 
   const address = getLanAddress(device);
   if (!address)
-    return { status: "The live Tuya account response supplied no camera IP on a local subnet.", streams: [] };
+    return { status: `${identity} The live Tuya account response supplied no camera IP on a local subnet.`, streams: [] };
 
   const candidates = profiles.map(profile => ({ ...profile, url: `rtsp://${address}:8554${profile.path}` }));
   const failures = new Map<string, string>();
@@ -69,5 +71,5 @@ export async function testModelStreams(device: TuyaDevice, ffmpeg: string): Prom
     const result = verified.some(stream => stream.url === url) ? "playable" : failures.get(url);
     return `${name} — ${result || "no decoded video"}`;
   }).join(". ");
-  return { status, streams };
+  return { status: `${identity} ${status}`, streams };
 }
