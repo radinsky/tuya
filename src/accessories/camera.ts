@@ -22,9 +22,27 @@ import sdk, {
   PanTiltZoom,
   PanTiltZoomCommand,
   PanTiltZoomMovement,
+  Setting,
+  Settings,
+  SettingValue,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
 import { TuyaDeviceStatus } from "../tuya/const";
+import { LocalStream, localQuality, validateLocalRtspUrl, verifyLocalStreams } from "../tuya/local-rtsp";
+
+const CLOUD_RTSP: ResponseMediaStreamOptions = {
+  id: "cloud-rtsp",
+  name: "Cloud RTSP",
+  container: "rtsp",
+  video: { codec: "h264" },
+  audio: { codec: "pcm_ulaw" },
+  source: "cloud",
+  tool: "ffmpeg",
+};
+const LOCAL_RTSP_ID = "local-rtsp";
+const LOCAL_URLS_KEY = "localRtspUrls";
+const LEGACY_LOCAL_URL_KEY = "studio_tuya_controls_v1_local_rtsp";
+const LOCAL_QUALITY_KEY = "localRtspQuality";
 
 // TODO: Allow setting motion info based on dp name?
 const SCHEMA_CODE = {
@@ -51,11 +69,66 @@ const PTZ_DIRECTIONS = [
   ["7", "0", "1"],
 ];
 
-export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom {
+export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom, Settings {
   private lightAccessory: ScryptedDeviceBase | undefined;
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
   private ptzQueue: Promise<void> = Promise.resolve();
+  private localCheck?: {
+    key: string;
+    result: Promise<LocalStream[]>;
+    verified?: LocalStream[];
+    retryAt?: number;
+  };
+
+  private get localUrlSlots(): string[] {
+    const saved = this.storage.getItem(LOCAL_URLS_KEY);
+    if (saved)
+      return JSON.parse(saved);
+    const legacy = this.storage.getItem(LEGACY_LOCAL_URL_KEY);
+    return legacy ? [legacy] : [];
+  }
+
+  private get localUrls(): string[] {
+    return [...new Set(this.localUrlSlots.filter(Boolean))];
+  }
+
+  private getVerifiedLocalStreams(urls: string[] = this.localUrls): Promise<LocalStream[]> {
+    if (!urls.length) return Promise.resolve([]);
+    const key = JSON.stringify(urls);
+    if (this.localCheck?.key === key && (this.localCheck.retryAt ?? Infinity) > Date.now())
+      return this.localCheck.result;
+
+    const result = sdk.mediaManager.getFFmpegPath()
+      .then(ffmpeg => verifyLocalStreams(ffmpeg, urls))
+      .catch(() => []);
+    const check: NonNullable<TuyaCamera["localCheck"]> = { key, result };
+    this.localCheck = check;
+    void result.then(verified => {
+      check.verified = verified;
+      if (!verified.length) check.retryAt = Date.now() + 30000;
+    });
+    return result;
+  }
+
+  private async bestLocalStream(): Promise<LocalStream | undefined> {
+    const streams = await this.getVerifiedLocalStreams();
+    const configured = new Set(this.localUrls);
+    const available = streams.filter(stream => configured.has(stream.url));
+    const preferred = this.storage.getItem(LOCAL_QUALITY_KEY);
+    return available.find(stream => localQuality(stream) === preferred) ?? available[0];
+  }
+
+  private localStreamOptions(stream: LocalStream): ResponseMediaStreamOptions {
+    return {
+      id: LOCAL_RTSP_ID,
+      name: "Native Local RTSP",
+      container: "rtsp",
+      source: "local",
+      tool: "ffmpeg",
+      video: { width: stream.width, height: stream.height },
+    };
+  }
 
   private writableSchema(code: string) {
     return this.tuyaDevice.schema.find(s => s.code === code && (s.mode === "rw" || s.mode === "w"));
@@ -145,6 +218,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
         ...super.deviceSpecs.interfaces,
         ScryptedInterface.VideoCamera,
         ScryptedInterface.DeviceProvider,
+        ScryptedInterface.Settings,
         indicatorSchema ? ScryptedInterface.OnOff : null,
         motionSchema ? ScryptedInterface.MotionSensor : null,
         doorbellSchema ? ScryptedInterface.BinarySensor : null,
@@ -181,8 +255,88 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     await this.sendCommands({ code: indicatorSchema.code, value: true })
   }
 
-  // Video Camera
+  async getSettings(): Promise<Setting[]> {
+    const group = "Tuya Video";
+    const slots = this.localUrlSlots;
+    const nextSlot = slots.includes("") ? [] : [""];
+    const settings: Setting[] = [...slots, ...nextSlot].map((url, index) => ({
+      group,
+      key: `local_rtsp_${index}`,
+      title: index ? `Native Local RTSP URL ${index + 1}` : "Native Local RTSP URL",
+      description: index ? undefined : "Enter the camera's local stream URL. Add other profiles to let Scrypted select the highest verified quality.",
+      type: "password",
+      value: url,
+    }));
+    const urls = this.localUrls;
+    if (!urls.length) return settings;
+
+    const verified = this.localCheck?.key === JSON.stringify(urls) ? this.localCheck.verified : undefined;
+    const qualities = [...new Set(verified?.map(localQuality))];
+    settings.push({
+      group,
+      title: "Verified local resolutions",
+      readonly: true,
+      value: qualities.length ? qualities.join(", ") : verified ? "No local video could be verified" : "Waiting for verification",
+    });
+    if (qualities.length > 1) {
+      const preferred = this.storage.getItem(LOCAL_QUALITY_KEY);
+      settings.push({
+        group,
+        key: LOCAL_QUALITY_KEY,
+        title: "Local video quality",
+        choices: ["Auto", ...qualities],
+        value: preferred && qualities.includes(preferred) ? preferred : "Auto",
+      });
+    }
+    settings.push({
+      group,
+      key: "verify_local_rtsp",
+      title: "Verify local streams",
+      type: "button",
+    });
+    return settings;
+  }
+
+  async putSetting(key: string, value: SettingValue): Promise<void> {
+    const slot = /^local_rtsp_(\d+)$/.exec(key);
+    if (slot) {
+      const slots = this.localUrlSlots;
+      const index = Number(slot[1]);
+      if (index > slots.length || (value != null && typeof value !== "string"))
+        throw new Error("Invalid local RTSP setting");
+      slots[index] = value?.trim() ? validateLocalRtspUrl(value) : "";
+      while (slots.length && !slots.at(-1)) slots.pop();
+      this.storage.setItem(LOCAL_URLS_KEY, JSON.stringify(slots));
+    } else if (key === LOCAL_QUALITY_KEY && typeof value === "string" &&
+        (value === "Auto" || this.localCheck?.verified?.some(stream => localQuality(stream) === value))) {
+      this.storage.setItem(LOCAL_QUALITY_KEY, value);
+    } else if (key === "verify_local_rtsp") {
+      this.localCheck = undefined;
+      await this.getVerifiedLocalStreams();
+    } else {
+      throw new Error("Requested Tuya video setting is unavailable");
+    }
+    await this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+    await this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined);
+  }
+
+  private createStream(url: string, options: ResponseMediaStreamOptions): Promise<MediaObject> {
+    return this.createMediaObject({
+      url,
+      container: options.container,
+      mediaStreamOptions: options,
+    } satisfies MediaStreamUrl, ScryptedMimeTypes.MediaStreamUrl);
+  }
+
   async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
+    if (!options?.id || options.id === LOCAL_RTSP_ID) {
+      const local = await this.bestLocalStream();
+      if (local)
+        return this.createStream(local.url, this.localStreamOptions(local));
+      if (options?.id)
+        throw new Error("No verified native local RTSP stream is available");
+    }
+
     // Always create new rtsp since it can only be used once and we only have 30 seconds before we can
     // use it.
     if (!this.tuyaDevice.online) {
@@ -197,32 +351,13 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
       throw new Error(`Failed to capture stream for ${this.name}: RTSPS link not found.`);
     }
 
-    return this.createMediaObject(
-      {
-        url: rtsps.url,
-        container: "rtsp",
-        mediaStreamOptions: (await this.getVideoStreamOptions())[0],
-      } satisfies MediaStreamUrl,
-      ScryptedMimeTypes.MediaStreamUrl
-    );
+    return this.createStream(rtsps.url, structuredClone(CLOUD_RTSP));
   }
 
-  async getVideoStreamOptions(): Promise<[ResponseMediaStreamOptions]> {
-    return [
-      {
-        id: "cloud-rtsp",
-        name: "Cloud RTSP",
-        container: "rtsp",
-        video: {
-          codec: "h264",
-        },
-        audio: {
-          codec: "pcm_ulaw",
-        },
-        source: "cloud",
-        tool: "ffmpeg",
-      },
-    ];
+  async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
+    const local = await this.bestLocalStream();
+    const cloud = structuredClone(CLOUD_RTSP);
+    return local ? [this.localStreamOptions(local), cloud] : [cloud];
   }
 
   async updateAllValues(): Promise<void> {
