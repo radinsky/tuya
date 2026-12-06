@@ -22,17 +22,32 @@ import sdk, {
   PanTiltZoom,
   PanTiltZoomCommand,
   PanTiltZoomMovement,
+  Setting,
+  Settings,
+  SettingValue,
 } from "@scrypted/sdk";
 import { TuyaAccessory } from "./accessory";
 import { TuyaDeviceStatus } from "../tuya/const";
+import { HlsProfile, normalizeHls, profileLabel, readHlsProfiles } from "../tuya/hls";
 
 const CLOUD_HLS: ResponseMediaStreamOptions = {
   id: "cloud-hls",
   name: "Cloud HLS",
-  container: "hls",
+  container: "matroska",
   source: "cloud",
   tool: "ffmpeg",
 };
+const CLOUD_AUTO: ResponseMediaStreamOptions = { ...CLOUD_HLS, id: "cloud-auto", name: "Cloud Auto" };
+const NATIVE_RTSP: ResponseMediaStreamOptions = {
+  id: "local-rtsp",
+  name: "Native Local RTSP",
+  container: "rtsp",
+  source: "local",
+  tool: "ffmpeg",
+};
+// Preserve the URL configured by the earlier local test build.
+const LOCAL_RTSP_KEY = "studio_tuya_controls_v1_local_rtsp";
+const HLS_QUALITY_KEY = "hlsQuality";
 const CLOUD_RTSP: ResponseMediaStreamOptions = {
   id: "cloud-rtsp",
   name: "Cloud RTSP",
@@ -68,11 +83,21 @@ const PTZ_DIRECTIONS = [
   ["7", "0", "1"],
 ];
 
-export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom {
+export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCamera, BinarySensor, MotionSensor, OnOff, Buttons, PressButtons, PanTiltZoom, Settings {
   private lightAccessory: ScryptedDeviceBase | undefined;
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
   private ptzQueue: Promise<void> = Promise.resolve();
+  private hlsProfiles: HlsProfile[] | undefined;
+  private lastCloudStream: string | undefined;
+
+  private get localRtspUrl() {
+    return this.storage.getItem(LOCAL_RTSP_KEY);
+  }
+
+  private get hlsQualities() {
+    return [...new Set(this.hlsProfiles?.map(profileLabel))];
+  }
 
   private writableSchema(code: string) {
     return this.tuyaDevice.schema.find(s => s.code === code && (s.mode === "rw" || s.mode === "w"));
@@ -162,6 +187,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
         ...super.deviceSpecs.interfaces,
         ScryptedInterface.VideoCamera,
         ScryptedInterface.DeviceProvider,
+        ScryptedInterface.Settings,
         indicatorSchema ? ScryptedInterface.OnOff : null,
         motionSchema ? ScryptedInterface.MotionSensor : null,
         doorbellSchema ? ScryptedInterface.BinarySensor : null,
@@ -198,40 +224,149 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     await this.sendCommands({ code: indicatorSchema.code, value: true })
   }
 
-  // Video Camera
-  async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
-    if (!this.tuyaDevice.online) {
-      this.log.e(`${this.name} is currently offline. Will not be able to stream until device is back online.`);
-      throw new Error(`Failed to stream ${this.name}: Camera is offline.`);
-    }
-
+  async getSettings(): Promise<Setting[]> {
+    const group = "Tuya Video";
+    const settings: Setting[] = [{
+      key: "local_rtsp",
+      group,
+      title: "Native Local RTSP URL",
+      description: "Optional direct camera URL. Adds a Native Local RTSP stream.",
+      type: "password",
+      value: this.localRtspUrl || "",
+    }];
     const api = this.plugin.api;
+    if (api && "getHLS" in api) {
+      const qualities = this.hlsQualities;
+      settings.push({
+        group,
+        title: "Cloud HLS profiles",
+        readonly: true,
+        value: qualities.length ? qualities.join(", ")
+          : this.hlsProfiles ? "Playlist lists no separate quality variants" : "Available after opening Cloud Auto or Cloud HLS",
+      });
+      if (qualities.length > 1) {
+        const preferred = this.storage.getItem(HLS_QUALITY_KEY);
+        settings.push({
+          key: HLS_QUALITY_KEY,
+          group,
+          title: "Cloud HLS quality",
+          choices: ["Auto", ...qualities],
+          value: preferred && qualities.includes(preferred) ? preferred : "Auto",
+        });
+      }
+      if (this.lastCloudStream) {
+        settings.push({
+          group,
+          title: "Last cloud stream opened",
+          readonly: true,
+          value: this.lastCloudStream,
+        });
+      }
+    }
+    return settings;
+  }
+
+  async putSetting(key: string, value: SettingValue): Promise<void> {
+    if (key === "local_rtsp") {
+      if (value != null && typeof value !== "string")
+        throw new Error("Enter a direct camera RTSP URL");
+      const url = value?.trim();
+      if (url) {
+        let parsed: URL;
+        try {
+          parsed = new URL(url);
+        } catch {
+          throw new Error("Enter a direct camera RTSP or RTSPS URL");
+        }
+        if (!["rtsp:", "rtsps:"].includes(parsed.protocol) || !parsed.hostname ||
+            ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname))
+          throw new Error("Enter a direct camera RTSP or RTSPS URL");
+        this.storage.setItem(LOCAL_RTSP_KEY, url);
+      } else {
+        this.storage.removeItem(LOCAL_RTSP_KEY);
+      }
+    } else if (key === HLS_QUALITY_KEY && typeof value === "string" &&
+        (value === "Auto" || this.hlsQualities.includes(value))) {
+      this.storage.setItem(HLS_QUALITY_KEY, value);
+    } else {
+      throw new Error("Requested Tuya video setting is unavailable");
+    }
+    await this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+    await this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined);
+  }
+
+  private createStream(url: string, options: ResponseMediaStreamOptions): Promise<MediaObject> {
+    return this.createMediaObject({
+      url,
+      container: options.container,
+      mediaStreamOptions: structuredClone(options),
+    } satisfies MediaStreamUrl, ScryptedMimeTypes.MediaStreamUrl);
+  }
+
+  private async openHls(streamOptions: ResponseMediaStreamOptions): Promise<MediaObject> {
+    const api = this.plugin.api;
+    if (!api || !("getHLS" in api))
+      throw new Error("Tuya Cloud HLS requires Smart Life login");
+    const { url } = await api.getHLS(this.tuyaDevice.id);
+    let manifest: URL;
+    try {
+      manifest = new URL(url);
+    } catch {
+      throw new Error("Tuya Cloud HLS did not supply a valid playlist URL");
+    }
+    if (!["http:", "https:"].includes(manifest.protocol))
+      throw new Error("Tuya Cloud HLS did not supply an HTTP playlist");
+
+    this.hlsProfiles = await readHlsProfiles(manifest.href).catch(() => undefined);
+    const preferred = this.storage.getItem(HLS_QUALITY_KEY);
+    const selected = this.hlsProfiles?.find(profile => profileLabel(profile) === preferred);
+    // When no profile is explicitly selected, FFmpeg selects the highest-resolution video.
+    const ffmpeg = await sdk.mediaManager.getFFmpegPath();
+    const normalized = await normalizeHls(ffmpeg, manifest.href, selected);
+    const resolution = normalized.resolution ?? (selected && profileLabel(selected));
+    this.lastCloudStream = resolution ? `Cloud HLS · ${resolution}` : "Cloud HLS";
+    this.console.info(this.lastCloudStream + " opened");
+    const dimensions = resolution?.split("×").map(Number);
+    const video = dimensions ? { width: dimensions[0], height: dimensions[1] } : undefined;
+    return this.createStream(normalized.url, { ...streamOptions, video });
+  }
+
+  async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
     const streamOptions = (await this.getVideoStreamOptions())
-      .find(stream => stream.id === (options?.id ?? CLOUD_RTSP.id));
+      .find((stream, index) => options?.id ? stream.id === options.id : index === 0);
     if (!streamOptions)
       throw new Error("Requested Tuya stream is unavailable");
+    const localUrl = this.localRtspUrl;
+    if (streamOptions.id === NATIVE_RTSP.id && localUrl)
+      return this.createStream(localUrl, streamOptions);
+    if (!this.tuyaDevice.online)
+      throw new Error(`Failed to stream ${this.name}: Camera is offline.`);
 
-    const stream = streamOptions.id === CLOUD_HLS.id && api && "getHLS" in api
-      ? await api.getHLS(this.tuyaDevice.id)
-      : await api?.getRTSP(this.tuyaDevice.id);
+    if (streamOptions.id === CLOUD_HLS.id)
+      return this.openHls(streamOptions);
+
+    const automatic = streamOptions.id === CLOUD_AUTO.id;
+    if (automatic) {
+      try {
+        return await this.openHls(streamOptions);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Tuya Cloud HLS failed";
+        this.console.warn(`Cloud Auto is using RTSP: ${message}`);
+      }
+    }
+    const api = this.plugin.api;
+    const stream = await api?.getRTSP(this.tuyaDevice.id);
     if (!stream?.url)
       throw new Error(`Failed to capture stream for ${this.name}: URL unavailable.`);
-
-    return this.createMediaObject(
-      {
-        url: stream.url,
-        container: streamOptions.container,
-        mediaStreamOptions: streamOptions,
-      } satisfies MediaStreamUrl,
-      ScryptedMimeTypes.MediaStreamUrl
-    );
+    this.lastCloudStream = automatic ? "Cloud RTSP (HLS fallback)" : "Cloud RTSP";
+    return this.createStream(stream.url, { ...CLOUD_RTSP, id: streamOptions.id, name: streamOptions.name });
   }
 
   async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
     const api = this.plugin.api;
-    // Stream discovery happens while rendering settings, before a viewer is ready.
-    // Allocate a signed URL only when its stream is opened.
-    const options = api && "getHLS" in api ? [CLOUD_RTSP, CLOUD_HLS] : [CLOUD_RTSP];
+    const options = api && "getHLS" in api ? [CLOUD_AUTO, CLOUD_RTSP, CLOUD_HLS] : [CLOUD_RTSP];
+    if (this.localRtspUrl)
+      options.unshift(NATIVE_RTSP);
     return structuredClone(options);
   }
 
