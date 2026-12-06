@@ -106,7 +106,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     this.localCheck = check;
     void result.then(verified => {
       check.verified = verified;
-      if (!verified.length) check.retryAt = Date.now() + 30000;
+      if (verified.length < urls.length) check.retryAt = Date.now() + 30000;
     });
     return result;
   }
@@ -257,33 +257,33 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
 
   async getSettings(): Promise<Setting[]> {
     const group = "Tuya Video";
-    const slots = this.localUrlSlots;
-    const nextSlot = slots.includes("") ? [] : [""];
-    const settings: Setting[] = [...slots, ...nextSlot].map((url, index) => ({
-      group,
-      key: `local_rtsp_${index}`,
-      title: index ? `Native Local RTSP URL ${index + 1}` : "Native Local RTSP URL",
-      description: index ? undefined : "Enter the camera's local stream URL. Add other profiles to let Scrypted select the highest verified quality.",
-      type: "password",
-      value: url,
-    }));
     const urls = this.localUrls;
-    if (!urls.length) return settings;
+    if (!urls.length) {
+      return [{ group, title: "Local streams", readonly: true, value: "No local profiles saved" }];
+    }
 
     const verified = this.localCheck?.key === JSON.stringify(urls) ? this.localCheck.verified : undefined;
     const qualities = [...new Set(verified?.map(localQuality))];
-    settings.push({
-      group,
-      title: "Verified local resolutions",
-      readonly: true,
-      value: qualities.length ? qualities.join(", ") : verified ? "No local video could be verified" : "Waiting for verification",
+    const settings: Setting[] = urls.map((url, index) => {
+      const { protocol, host } = new URL(url);
+      const stream = verified?.find(profile => profile.url === url);
+      const status = stream ? localQuality(stream) : verified ? "No video verified" : "Verification pending";
+      return {
+        group,
+        key: `local_profile_status_${index}`,
+        title: `Local profile ${index + 1}`,
+        description: "Camera address and last verification result.",
+        readonly: true,
+        value: `${protocol}//${host} · ${status}`,
+      };
     });
     if (qualities.length > 1) {
       const preferred = this.storage.getItem(LOCAL_QUALITY_KEY);
-      settings.push({
+      settings.unshift({
         group,
         key: LOCAL_QUALITY_KEY,
-        title: "Local video quality",
+        title: "Local stream quality",
+        description: "Auto selects the highest verified resolution. This setting applies to Native Local RTSP.",
         choices: ["Auto", ...qualities],
         value: preferred && qualities.includes(preferred) ? preferred : "Auto",
       });
@@ -299,7 +299,16 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
 
   async putSetting(key: string, value: SettingValue): Promise<void> {
     const slot = /^local_rtsp_(\d+)$/.exec(key);
-    if (slot) {
+    if (key === "add_local_rtsp_profiles") {
+      if (!Array.isArray(value) || !value.length || !value.every(url => typeof url === "string"))
+        throw new Error("Invalid local RTSP profiles");
+      const profiles = (value as string[]).map(validateLocalRtspUrl);
+      const urls = [...new Set([...this.localUrls, ...profiles])];
+      const verified = await this.getVerifiedLocalStreams(urls);
+      if (!profiles.every(url => verified.some(stream => stream.url === url)))
+        throw new Error("Could not verify all imported local profiles");
+      this.storage.setItem(LOCAL_URLS_KEY, JSON.stringify([...new Set([...this.localUrls, ...profiles])]));
+    } else if (slot) {
       const slots = this.localUrlSlots;
       const index = Number(slot[1]);
       if (index > slots.length || (value != null && typeof value !== "string"))
@@ -308,7 +317,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
       while (slots.length && !slots.at(-1)) slots.pop();
       this.storage.setItem(LOCAL_URLS_KEY, JSON.stringify(slots));
     } else if (key === LOCAL_QUALITY_KEY && typeof value === "string" &&
-        (value === "Auto" || this.localCheck?.verified?.some(stream => localQuality(stream) === value))) {
+        (value === "Auto" || (await this.getVerifiedLocalStreams()).some(stream => localQuality(stream) === value))) {
       this.storage.setItem(LOCAL_QUALITY_KEY, value);
     } else if (key === "verify_local_rtsp") {
       this.localCheck = undefined;
