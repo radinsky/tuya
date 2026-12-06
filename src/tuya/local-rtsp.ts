@@ -28,7 +28,11 @@ export function validateLocalRtspUrl(value: string): string {
   return url;
 }
 
-export async function verifyLocalStreams(ffmpeg: string, urls: string[]): Promise<LocalStream[]> {
+export async function verifyLocalStreams(
+  ffmpeg: string,
+  urls: string[],
+  onFailure?: (url: string, reason: string) => void,
+): Promise<LocalStream[]> {
   const verified: LocalStream[] = [];
   // Some cameras serve only one client during startup. Finish each probe before
   // opening the next URL and keep an unreachable profile out of the selector.
@@ -44,9 +48,16 @@ export async function verifyLocalStreams(ffmpeg: string, urls: string[]): Promis
         : /Video:[^\r\n]*?\b(\d{2,5})x(\d{2,5})\b/.exec(stderr.slice(output));
       if (dimensions && /^frame=[1-9][0-9]*\s*$/m.test(stdout)) {
         verified.push({ url, width: Number(dimensions[1]), height: Number(dimensions[2]) });
+      } else {
+        onFailure?.(url, "no decoded video");
       }
-    } catch {
+    } catch (error) {
       // FFmpeg errors may contain credentials from the configured URL.
+      const { stderr, killed, code } = error as { stderr?: string; killed?: boolean; code?: string };
+      const reason = /\b401 Unauthorized\b/i.test(stderr || "") ? "authentication required"
+        : killed ? "timed out"
+        : code === "ENOENT" ? "FFmpeg unavailable" : "no decoded video";
+      onFailure?.(url, reason);
     }
   }
   return verified.sort((a, b) => b.width * b.height - a.width * a.height);

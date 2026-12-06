@@ -38,13 +38,20 @@ export class TuyaSharingAPI {
     });
   }
 
-  public async fetchDevices(): Promise<TuyaDevice[]> {
+  private async fetchHomeDevices(): Promise<TuyaDevice[]> {
     const homes = await this.queryHomes();
     const firstHomeId = homes.at(0)?.ownerId;
     if (!firstHomeId) return [];
     const devicesResponse = await this._request<TuyaDevice[]>("GET", "/v1.0/m/life/ha/home/devices", { homeId: firstHomeId });
-    return Promise.all((devicesResponse.result || [])
-      .map(p => this.updateDeviceSpecs(p).catch(() => p)));
+    return devicesResponse.result || [];
+  }
+
+  public async fetchDevices(): Promise<TuyaDevice[]> {
+    return Promise.all((await this.fetchHomeDevices()).map(device => this.updateDeviceSpecs(device).catch(() => device)));
+  }
+
+  public async fetchDeviceForLocalTest(id: string): Promise<TuyaDevice | undefined> {
+    return (await this.fetchHomeDevices()).find(device => device.id === id);
   }
 
   public async sendCommands(deviceId: string, commands: TuyaDeviceStatus[]): Promise<boolean> {

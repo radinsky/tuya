@@ -29,6 +29,8 @@ import sdk, {
 import { TuyaAccessory } from "./accessory";
 import { TuyaDeviceStatus } from "../tuya/const";
 import { LocalStream, localQuality, validateLocalRtspUrl, verifyLocalStreams } from "../tuya/local-rtsp";
+import { ModelStreamTest, testModelStreams } from "../tuya/model-stream-test";
+import { TuyaSharingAPI } from "../tuya/sharing";
 
 const CLOUD_RTSP: ResponseMediaStreamOptions = {
   id: "cloud-rtsp",
@@ -74,6 +76,7 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   private privacyAccessory: ScryptedDeviceBase | undefined;
   private privacyRegistration: Promise<void> | undefined;
   private ptzQueue: Promise<void> = Promise.resolve();
+  private cleanStreamTest?: ModelStreamTest;
   private localCheck?: {
     key: string;
     result: Promise<LocalStream[]>;
@@ -119,10 +122,10 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
     return available.find(stream => localQuality(stream) === preferred) ?? available[0];
   }
 
-  private localStreamOptions(stream: LocalStream): ResponseMediaStreamOptions {
+  private localStreamOptions(stream: LocalStream, id = LOCAL_RTSP_ID, name = "Native Local RTSP"): ResponseMediaStreamOptions {
     return {
-      id: LOCAL_RTSP_ID,
-      name: "Native Local RTSP",
+      id,
+      name,
       container: "rtsp",
       source: "local",
       tool: "ffmpeg",
@@ -257,9 +260,16 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
 
   async getSettings(): Promise<Setting[]> {
     const group = "Tuya Video";
+    if (this.cleanStreamTest) {
+      return [
+        { group, key: "clean_stream_test_status", title: "Clean stream test", readonly: true, value: this.cleanStreamTest.status },
+        { group, key: "stop_clean_stream_test", title: "End clean stream test", type: "button" },
+      ];
+    }
+    const startTest: Setting = { group, key: "start_clean_stream_test", title: "Start clean stream test", type: "button" };
     const urls = this.localUrls;
     if (!urls.length) {
-      return [{ group, title: "Local streams", readonly: true, value: "No local profiles saved" }];
+      return [startTest, { group, title: "Local streams", readonly: true, value: "No local profiles saved" }];
     }
 
     const verified = this.localCheck?.key === JSON.stringify(urls) ? this.localCheck.verified : undefined;
@@ -294,12 +304,34 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
       title: "Verify local streams",
       type: "button",
     });
-    return settings;
+    return [startTest, ...settings];
   }
 
   async putSetting(key: string, value: SettingValue): Promise<void> {
     const slot = /^local_rtsp_(\d+)$/.exec(key);
-    if (key === "add_local_rtsp_profiles") {
+    if (key === "start_clean_stream_test") {
+      const test: ModelStreamTest = { status: "Checking the live Tuya account and local streams.", streams: [] };
+      this.cleanStreamTest = test;
+      try {
+        await this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined);
+        const api = this.plugin.api;
+        if (api instanceof TuyaSharingAPI) {
+          const device = await api.fetchDeviceForLocalTest(this.tuyaDevice.id);
+          if (device) {
+            const ffmpeg = await sdk.mediaManager.getFFmpegPath();
+            Object.assign(test, await testModelStreams(device, ffmpeg));
+          } else {
+            test.status = "The live Tuya account response did not include this camera.";
+          }
+        } else {
+          test.status = "Connect the plugin using Smart Life to run this test.";
+        }
+      } catch {
+        test.status = "The clean test could not read Tuya or run the stream probe.";
+      }
+    } else if (key === "stop_clean_stream_test") {
+      this.cleanStreamTest = undefined;
+    } else if (key === "add_local_rtsp_profiles") {
       if (!Array.isArray(value) || !value.length || !value.every(url => typeof url === "string"))
         throw new Error("Invalid local RTSP profiles");
       const profiles = (value as string[]).map(validateLocalRtspUrl);
@@ -338,7 +370,14 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   }
 
   async getVideoStream(options?: MediaStreamOptions): Promise<MediaObject> {
-    if (!options?.id || options.id === LOCAL_RTSP_ID) {
+    if (this.cleanStreamTest) {
+      const { streams } = this.cleanStreamTest;
+      const testStream = options?.id ? streams.find(stream => stream.id === options.id) : streams[0];
+      if (testStream)
+        return this.createStream(testStream.url, this.localStreamOptions(testStream, testStream.id, testStream.name));
+      if (options?.id && options.id !== CLOUD_RTSP.id)
+        throw new Error("Choose a stream available in the clean test.");
+    } else if (!options?.id || options.id === LOCAL_RTSP_ID) {
       const local = await this.bestLocalStream();
       if (local)
         return this.createStream(local.url, this.localStreamOptions(local));
@@ -364,8 +403,10 @@ export class TuyaCamera extends TuyaAccessory implements DeviceProvider, VideoCa
   }
 
   async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
-    const local = await this.bestLocalStream();
     const cloud = structuredClone(CLOUD_RTSP);
+    if (this.cleanStreamTest)
+      return [...this.cleanStreamTest.streams.map(stream => this.localStreamOptions(stream, stream.id, stream.name)), cloud];
+    const local = await this.bestLocalStream();
     return local ? [this.localStreamOptions(local), cloud] : [cloud];
   }
 
