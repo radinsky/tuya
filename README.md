@@ -9,6 +9,12 @@ The plugin will discover all the cameras within Tuya (or Smart Life) app to Scry
 - Supports Tuya Doorbell Cameras with ring notifications.
 - ~~(Once Tuya Upgrades Security) 2-Way communication (for devices that support WebRTC).~~ (will not add support as of this time.)
 
+## Local RTSP streams
+
+Open a Tuya camera's **Settings → Tuya Video** and enter a **Local Main RTSP URL**, a **Local Substream RTSP URL**, or both. If the camera requires authentication, use its RTSP credentials in the URL, for example `rtsp://username:password@camera.example:8554/stream`. The settings show the full URL, including any credentials in it.
+
+Choose **Local Main**, **Local Substream**, or **Cloud RTSP** under **Streams → Manage → Local Stream**. Clear a URL to remove that local stream from the choices.
+
 ## Authenticating
 
 <details>
