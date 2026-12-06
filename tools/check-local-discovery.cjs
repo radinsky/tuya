@@ -110,18 +110,21 @@ function dnsRecords(packet) {
         if (instance.toLowerCase().endsWith('.' + service))
           records.push({ instance });
       } else if (type === 33 && name.toLowerCase().endsWith('.' + service) && offset >= start + 7) {
-        records.push({ instance: name, port: packet.readUInt16BE(start + 4) });
+        records.push({ instance: name, port: packet.readUInt16BE(start + 4), target: dnsName(packet, start + 6).name });
       } else if (type === 16 && name.toLowerCase().endsWith('.' + service)) {
         const paths = [];
+        const fields = [];
         for (let pos = start; pos < offset;) {
           const length = packet.readUInt8(pos++);
           if (pos + length > offset) throw new Error('Incomplete DNS TXT record');
           const entry = packet.toString('utf8', pos, pos + length);
           pos += length;
+          const field = /^([a-zA-Z][a-zA-Z0-9_-]{0,30})=/.exec(entry)?.[1];
+          if (field) fields.push(field);
           const path = /^(?:path|rtsp_path)=(\/[a-zA-Z0-9._~/%-]*)$/i.exec(entry)?.[1];
           if (path && !path.startsWith('//')) paths.push(path);
         }
-        records.push({ instance: name, paths });
+        records.push({ instance: name, paths, fields });
       }
     }
     return records;
@@ -154,7 +157,7 @@ function bind(port, address, receive) {
   });
 }
 
-async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] } = {}) {
+async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [], mdnsInterface } = {}) {
   const addresses = new Map();
   const services = new Map();
   const sockets = [];
@@ -162,7 +165,12 @@ async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] 
   const pairedSeen = new Set();
   const cameraIds = new Set([deviceId, serial].filter(Boolean));
   const interfaces = Object.values(networkInterfaces()).flat()
-    .filter(entry => entry && entry.family === 'IPv4' && !entry.internal);
+    .filter(entry => entry && entry.family === 'IPv4' && !entry.internal
+      && (!mdnsInterface || entry.address === mdnsInterface));
+  if (!interfaces.length && mdnsInterface) throw new Error('Selected LAN interface not available');
+  const segment = mdnsInterface ? interfaces[0] : undefined;
+  const mask = segment?.netmask.split('.').map(Number);
+  const network = segment?.address.split('.').map((part, index) => Number(part) & mask[index]);
   const diagnostics = {
     networks: interfaces.map(({ cidr, address }) => cidr || address),
     listeners: [],
@@ -200,6 +208,8 @@ async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] 
   }
 
   function mdnsMessage(socket, packet, remote) {
+    if (network && !remote.address.split('.').every((part, index) => (Number(part) & mask[index]) === network[index]))
+      return;
     if (packet.length >= 12 && (packet.readUInt16BE(2) & 0x8000))
       diagnostics.mdnsResponses++;
     const records = dnsRecords(packet);
@@ -210,7 +220,7 @@ async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] 
       const key = record.instance.toLowerCase();
       const previous = peers.get(key);
       peers.set(key, { ...previous, ...record });
-      if (!previous && addresses.has(remote.address)) {
+      if (!previous && (mdnsInterface || addresses.has(remote.address))) {
         queryDetails(socket, remote.address, record);
       }
     }
@@ -226,14 +236,16 @@ async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] 
   }
 
   try {
-    await Promise.all([6666, 6667, 7000].map(async port => {
-      try {
-        sockets.push(await bind(port, '0.0.0.0', tuyaMessage));
-        diagnostics.listeners.push(`${port} open`);
-      } catch {
-        diagnostics.listeners.push(`${port} unavailable`);
-      }
-    }));
+    if (!mdnsInterface) {
+      await Promise.all([6666, 6667, 7000].map(async port => {
+        try {
+          sockets.push(await bind(port, '0.0.0.0', tuyaMessage));
+          diagnostics.listeners.push(`${port} open`);
+        } catch {
+          diagnostics.listeners.push(`${port} unavailable`);
+        }
+      }));
+    }
     const queries = [];
     try {
       const multicast = await bind(5353, '0.0.0.0', (packet, remote) => mdnsMessage(multicast, packet, remote));
@@ -250,28 +262,30 @@ async function discover(deviceId, milliseconds = 22000, { serial, knownIds = [] 
         Number(value) | (255 ^ Number(netmask.split('.')[index]))).join('.');
       const socket = await bind(0, address, (packet, remote) => {
         if (remote.port === 5353) mdnsMessage(socket, packet, remote);
-        else tuyaMessage(packet, remote);
+        else if (!mdnsInterface) tuyaMessage(packet, remote);
       });
       sockets.push(socket);
-      socket.setBroadcast(true);
+      if (!mdnsInterface) socket.setBroadcast(true);
       let multicast = true;
       try {
         socket.setMulticastInterface(address);
       } catch {
         multicast = false;
       }
-      const tuya = tuyaQuery(address);
+      const tuya = mdnsInterface ? undefined : tuyaQuery(address);
       const mdns = dnsQuery(service, 12);
       queries.push(() => {
-        socket.send(tuya, 7000, broadcast, error => {
-          if (!error) diagnostics.tuyaSent++;
-        });
+        if (tuya) {
+          socket.send(tuya, 7000, broadcast, error => {
+            if (!error) diagnostics.tuyaSent++;
+          });
+        }
         if (multicast) {
           socket.send(mdns, 5353, '224.0.0.251', error => {
             if (!error) diagnostics.mdnsSent++;
           });
         }
-        for (const peerAddress of addresses.keys()) {
+        for (const peerAddress of (mdnsInterface ? services : addresses).keys()) {
           for (const record of services.get(peerAddress)?.values() || [])
             queryDetails(socket, peerAddress, record);
         }
@@ -305,8 +319,35 @@ async function measure(url) {
   return 'no video received';
 }
 
+async function reportRtspAdvertisements(address, print) {
+  const { services, diagnostics } = await discover(undefined, 9000, { mdnsInterface: address });
+  print(`RTSP mDNS on ${address}: ${diagnostics.mdnsSent} queries, ${services.size} answering sources.`);
+  for (const [source, instances] of services) {
+    for (const { instance, target, port, paths = [], fields = [] } of instances.values()) {
+      const label = instance.slice(0, -service.length - 1).replace(/[^a-zA-Z0-9 ._-]/g, '_');
+      const hostname = target?.replace(/[^a-zA-Z0-9._-]/g, '_') || 'none';
+      const keys = [...new Set(fields)].join(', ') || 'none';
+      print(`Responder ${source} | Service ${label} | Target ${hostname} | Port ${port || 'none'} | Path count ${paths.length} | TXT keys ${keys}`);
+    }
+  }
+}
+
 async function main() {
   const print = message => process.stdout.write(message + '\n');
+  if (process.argv[2] === '--mdns-only') {
+    if (!process.argv[3]) {
+      print('The mDNS-only check requires the container LAN interface address.');
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      await reportRtspAdvertisements(process.argv[3], print);
+    } catch {
+      print('Could not browse RTSP advertisements on the selected container interface.');
+      process.exitCode = 1;
+    }
+    return;
+  }
   for (const level of ['log', 'info', 'warn', 'error', 'debug'])
     console[level] = () => {};
   const name = process.argv[2];
@@ -360,5 +401,5 @@ async function main() {
   }
 }
 
-module.exports = { collectProfiles, decodeAnnouncement, discover, dnsRecords, measure, tuyaQuery };
+module.exports = { collectProfiles, decodeAnnouncement, discover, dnsRecords, measure, reportRtspAdvertisements, tuyaQuery };
 if (require.main === module) void main();
